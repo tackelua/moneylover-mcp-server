@@ -1,5 +1,8 @@
 # Money Lover MCP Server
 
+[![npm version](https://img.shields.io/npm/v/moneylover-mcp-server)](https://www.npmjs.com/package/moneylover-mcp-server)
+[![license](https://img.shields.io/npm/l/moneylover-mcp-server)](LICENSE.md)
+
 Node.js implementation of a Model Context Protocol (MCP) server that wraps the unofficial Money Lover REST API (`AuthJWT`). The server exposes 36 MCP tools covering authentication, wallets, categories, transactions, atomic wallet transfers, balance adjustments, search totals, events, debts, and static configuration — enabling AI assistants or MCP-compatible clients to query and manage personal finance data.
 
 ## Features
