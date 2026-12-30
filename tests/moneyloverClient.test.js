@@ -592,5 +592,173 @@ describe('MoneyloverClient', () => {
         })
       ).rejects.toThrow(/IS_INCOMING_TRANSFER/);
     });
+
+    it('addTransaction and editTransaction forward excludeReport, eventId, parentId, and numeric amount', async () => {
+      global.fetch
+        .mockResolvedValueOnce(allCatsOk([{ _id: 'cat-1', account: 'w1', name: 'Food', metadata: 'food' }]))
+        .mockResolvedValueOnce(ok({ _id: 'tx-1' }))
+        .mockResolvedValueOnce(allCatsOk([{ _id: 'cat-1', account: 'w1', name: 'Food', metadata: 'food' }]))
+        .mockResolvedValueOnce(ok({ _id: 'tx-1' }));
+
+      const client = new MoneyloverClient('t');
+      await client.addTransaction({
+        walletId: 'w1',
+        categoryId: 'cat-1',
+        amount: 50000,
+        date: '2026-12-30',
+        note: 'NAV sync',
+        excludeReport: true,
+        eventId: 'ev-1',
+        parentId: 'p-1'
+      });
+
+      const addBody = JSON.parse(global.fetch.mock.calls[1][1].body);
+      expect(addBody).toMatchObject({
+        account: 'w1',
+        category: 'cat-1',
+        amount: '50000',
+        exclude_report: true,
+        event: 'ev-1',
+        parent: 'p-1'
+      });
+
+      await client.editTransaction('tx-1', {
+        walletId: 'w1',
+        categoryId: 'cat-1',
+        amount: 60000,
+        date: '2026-12-30',
+        excludeReport: true,
+        eventId: 'ev-2'
+      });
+
+      const editBody = JSON.parse(global.fetch.mock.calls[3][1].body);
+      expect(editBody).toMatchObject({
+        _id: 'tx-1',
+        amount: '60000',
+        exclude_report: true,
+        event: 'ev-2'
+      });
+    });
+
+    it('addWallet/editWallet and addCategory/editCategory forward optional Phase 2 fields', async () => {
+      global.fetch
+        .mockResolvedValueOnce(ok({ _id: 'w-new' }))
+        .mockResolvedValueOnce(ok({ _id: 'w-new' }))
+        .mockResolvedValueOnce(ok({ _id: 'c-new' }))
+        .mockResolvedValueOnce(ok({ _id: 'c-new' }));
+
+      const client = new MoneyloverClient('t');
+      await client.addWallet({
+        name: 'Vault',
+        currencyId: 4,
+        excludeTotal: true,
+        initialBalance: -250000
+      });
+      const addWalletBody = JSON.parse(global.fetch.mock.calls[0][1].body);
+      expect(addWalletBody).toMatchObject({
+        name: 'Vault',
+        currency_id: 4,
+        exclude_total: true,
+        hasBalance: true,
+        transaction: { amount: 250000, typeCategory: 2, note: '' }
+      });
+      expect(addWalletBody.transaction.displayDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+      await client.editWallet('w-new', { currencyId: 4, excludeTotal: false, archived: true });
+      const editWalletBody = JSON.parse(global.fetch.mock.calls[1][1].body);
+      expect(editWalletBody).toMatchObject({ _id: 'w-new', exclude_total: false, archived: true });
+
+      await client.addCategory({ walletId: 'w1', name: 'Sub', icon: 'icon_3', type: 2, parentId: 'p-cat' });
+      expect(JSON.parse(global.fetch.mock.calls[2][1].body)).toMatchObject({ parent: 'p-cat', type: 2 });
+
+      await client.editCategory('c-new', { icon: 'icon_3', parentId: 'p-cat-2' });
+      expect(JSON.parse(global.fetch.mock.calls[3][1].body)).toMatchObject({ _id: 'c-new', parent: 'p-cat-2' });
+    });
+
+    it('adjustBalance handles default date, USD decimals, category priority, zero delta, and invalid states', async () => {
+      const client = new MoneyloverClient('t');
+      await expect(client.adjustBalance({ walletId: 'w1', targetBalance: Number.NaN })).rejects.toThrow(/finite number/);
+      expect(global.fetch).not.toHaveBeenCalled();
+
+      // Missing/empty balance throws instead of silently assuming 0 VND
+      global.fetch.mockResolvedValueOnce(ok([{ _id: 'w1', name: 'Broken', balance: [{}] }]));
+      await expect(client.adjustBalance({ walletId: 'w1', targetBalance: 100 })).rejects.toThrow(/Unable to parse current balance/);
+
+      // Delta === 0 -> no-op (only getWallets called)
+      global.fetch.mockResolvedValueOnce(
+        ok([{ _id: 'w1', name: 'TCBS', balance: [{ VND: '1000000.00' }] }])
+      );
+      const noopRes = await client.adjustBalance({ walletId: 'w1', targetBalance: 1000000 });
+      expect(noopRes).toMatchObject({ adjusted: false, delta: 0, transaction: null });
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+
+      // Non-integer target for zero-decimal currency (VND) throws instead of silent no-op
+      global.fetch.mockResolvedValueOnce(ok([{ _id: 'w1', name: 'TCBS', balance: [{ VND: '100.00' }] }]));
+      await expect(client.adjustBalance({ walletId: 'w1', targetBalance: 100.4 })).rejects.toThrow(/must be an integer/);
+
+      // Explicit categoryId with wrong polarity (income category on negative delta) throws before posting
+      global.fetch
+        .mockResolvedValueOnce(ok([{ _id: 'w1', name: 'TCBS', balance: [{ VND: '1000.00' }] }]))
+        .mockResolvedValueOnce(allCatsOk([{ _id: 'cat-inc', account: 'w1', type: 1, metadata: 'IS_OTHER_INCOME' }]));
+      await expect(
+        client.adjustBalance({ walletId: 'w1', targetBalance: 500, categoryId: 'cat-inc' })
+      ).rejects.toThrow(/requires type 2/);
+
+      // Positive KWD 3-decimal delta with omitted date -> preserves 3 decimals, prefers local category
+      global.fetch
+        .mockResolvedValueOnce(ok([{ _id: 'w-kwd', name: 'KWD', balance: [{ KWD: '1.000' }] }]))
+        .mockResolvedValueOnce(allCatsOk([{ _id: 'other-inc', account: 'other', type: 1, metadata: 'IS_OTHER_INCOME' }]))
+        .mockResolvedValueOnce(allCatsOk([{ _id: 'local-inc', account: 'w-kwd', type: 1, metadata: 'IS_OTHER_INCOME' }]))
+        .mockResolvedValueOnce(ok({ _id: 'tx-kwd' }));
+
+      const kwdRes = await client.adjustBalance({ walletId: 'w-kwd', targetBalance: 1.234, note: 'KWD NAV' });
+      expect(kwdRes).toMatchObject({ adjusted: true, currency: 'KWD', delta: 0.234, excludeReport: true });
+      const kwdBody = JSON.parse(global.fetch.mock.calls[8][1].body);
+      expect(kwdBody).toMatchObject({ account: 'w-kwd', category: 'local-inc', amount: 0.234, exclude_report: true });
+      expect(kwdBody.displayDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+      // Foreign-wallet category without shared categories[] array is rejected; shared system category works
+      global.fetch
+        .mockResolvedValueOnce(ok([{ _id: 'w1', name: 'TCBS', balance: [{ VND: '1000000.00' }] }]))
+        .mockResolvedValueOnce(allCatsOk([{ _id: 'foreign-only', account: 'other-wallet', type: 2, metadata: 'IS_OTHER_EXPENSE' }]))
+        .mockResolvedValueOnce(allCatsOk([]));
+      await expect(
+        client.adjustBalance({ walletId: 'w1', targetBalance: 850000, date: '2026-12-30' })
+      ).rejects.toThrow(/No IS_OTHER_EXPENSE category found/);
+
+      global.fetch
+        .mockResolvedValueOnce(ok([{ _id: 'w1', name: 'TCBS', balance: [{ VND: '1000000.00' }] }]))
+        .mockResolvedValueOnce(
+          allCatsOk([{ _id: 'global-other-exp', account: 'other-wallet', type: 2, metadata: 'IS_OTHER_EXPENSE', categories: ['sub-1'] }])
+        )
+        .mockResolvedValueOnce(allCatsOk([]))
+        .mockResolvedValueOnce(ok({ _id: 'tx-adj' }));
+
+      const adjRes = await client.adjustBalance({
+        walletId: 'w1',
+        targetBalance: 850000,
+        date: '2026-12-30',
+        note: 'NAV reset'
+      });
+      expect(adjRes).toMatchObject({ adjusted: true, previousBalance: 1000000, targetBalance: 850000, delta: -150000, excludeReport: true });
+      const postBody = JSON.parse(global.fetch.mock.calls[15][1].body);
+      expect(postBody).toEqual({
+        account: 'w1',
+        category: 'global-other-exp',
+        amount: 150000,
+        displayDate: '2026-12-30',
+        exclude_report: true,
+        note: 'NAV reset',
+        with: []
+      });
+    });
+
+    it('getSearchBalance posts filters to /transaction/search/balance', async () => {
+      global.fetch.mockResolvedValueOnce(ok({ inflow: 100, outflow: 40, net: 60 }));
+      const res = await new MoneyloverClient('t').getSearchBalance({ accounts: ['w1'], note: 'grab' });
+      expect(res).toEqual({ inflow: 100, outflow: 40, net: 60 });
+      expect(global.fetch.mock.calls[0][0]).toContain('/transaction/search/balance');
+      expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual({ accounts: ['w1'], note: 'grab' });
+    });
   });
 });

@@ -20,12 +20,24 @@ describe('transfer_money MCP tool registration and schema', () => {
     else process.env.MONEYLOVER_MCP_DISABLE_ENV_FILE = originalDisable;
   });
 
-  async function setupToolClient(transferImpl) {
-    const transferMoney = vi.fn(transferImpl);
+  async function setupToolClient(overrides = {}) {
+    const mocks = {
+      transferMoney: vi.fn(typeof overrides === 'function' ? overrides : overrides.transferMoney ?? (async () => ({}))),
+      adjustBalance: vi.fn(overrides.adjustBalance ?? (async () => ({ adjusted: true }))),
+      getSearchBalance: vi.fn(overrides.getSearchBalance ?? (async () => ({ total: 0 }))),
+      getAllCategories: vi.fn(overrides.getAllCategories ?? (async () => [])),
+      addTransaction: vi.fn(overrides.addTransaction ?? (async () => ({ _id: 'tx1' }))),
+      searchTransactions: vi.fn(overrides.searchTransactions ?? (async () => []))
+    };
     vi.doMock('../src/moneyloverClient.js', () => ({
       MoneyloverClient: class {
         constructor() {}
-        transferMoney = transferMoney;
+        transferMoney = mocks.transferMoney;
+        adjustBalance = mocks.adjustBalance;
+        getSearchBalance = mocks.getSearchBalance;
+        getAllCategories = mocks.getAllCategories;
+        addTransaction = mocks.addTransaction;
+        searchTransactions = mocks.searchTransactions;
       },
       MoneyloverApiError: class extends Error {}
     }));
@@ -35,12 +47,12 @@ describe('transfer_money MCP tool registration and schema', () => {
       removeToken: vi.fn()
     }));
 
-    const { createMoneyloverServer } = await import('../src/server.js');
+    const { createMoneyloverServer, SERVER_VERSION } = await import('../src/server.js');
     const server = createMoneyloverServer();
     const client = new Client({ name: 'test-client', version: '1.0.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    return { client, server, transferMoney };
+    return { client, server, SERVER_VERSION, ...mocks };
   }
 
   it('registers transfer_money and rejects invalid string/non-positive amounts at Zod schema level', async () => {
@@ -92,6 +104,74 @@ describe('transfer_money MCP tool registration and schema', () => {
       });
       expect(resObj.isError).toBeFalsy();
       expect(resObj.structuredContent).toEqual({ ids: ['tx1', 'tx2'] });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('exposes Phase 2 tools, dynamic package version, fixed add_category type doc, and category filtering', async () => {
+    const { client, server, SERVER_VERSION, addTransaction, getSearchBalance, searchTransactions } = await setupToolClient({
+      getAllCategories: async () => [
+        { _id: 'c1', account: 'w1', metadata: 'IS_OTHER_EXPENSE' },
+        { _id: 'c2', account: 'w2', metadata: 'IS_OTHER_EXPENSE' },
+        { _id: 'c3', account: 'w1', metadata: 'food' }
+      ],
+      getSearchBalance: async () => [100, -50]
+    });
+
+    try {
+      expect(SERVER_VERSION).toBe('0.1.0');
+      expect(client.getServerVersion()?.version).toBe('0.1.0');
+
+      const { tools } = await client.listTools();
+      const byName = Object.fromEntries(tools.map(t => [t.name, t]));
+      expect(byName.adjust_balance).toBeDefined();
+      expect(byName.get_search_balance).toBeDefined();
+      expect(byName.add_category.inputSchema.properties.type.description).toBe('1 = income, 2 = expense');
+
+      const filtered = await client.callTool({
+        name: 'get_all_categories',
+        arguments: { walletId: 'w1', metadata: 'IS_OTHER_EXPENSE' }
+      });
+      expect(filtered.structuredContent).toEqual({
+        categories: [{ _id: 'c1', account: 'w1', metadata: 'IS_OTHER_EXPENSE' }],
+        total: 1,
+        returned: 1
+      });
+
+      const badDate = await client.callTool({
+        name: 'add_transaction',
+        arguments: { walletId: 'w1', categoryId: 'c1', amount: 100, date: '2026-12-30-extra' }
+      });
+      expect(badDate.isError).toBe(true);
+      expect(addTransaction).not.toHaveBeenCalled();
+
+      const balRes = await client.callTool({
+        name: 'get_search_balance',
+        arguments: { filters: { accounts: ['w1'] } }
+      });
+      expect(balRes.isError).toBeFalsy();
+      expect(balRes.structuredContent).toEqual({ balances: [100, -50] });
+      expect(getSearchBalance).toHaveBeenCalledWith({ accounts: ['w1'] });
+
+      const adjRes = await client.callTool({
+        name: 'adjust_balance',
+        arguments: { walletId: 'w1', targetBalance: 500000 }
+      });
+      expect(adjRes.isError).toBeFalsy();
+      expect(adjRes.structuredContent).toEqual({ adjusted: true });
+
+      await client.callTool({
+        name: 'search_transactions',
+        arguments: { filters: { limit: 999999 } }
+      });
+      await client.callTool({
+        name: 'search_transactions',
+        arguments: { limit: 50, filters: { limit: 1 } }
+      });
+      expect(searchTransactions).toHaveBeenNthCalledWith(1, { limit: 200 });
+      expect(searchTransactions).toHaveBeenNthCalledWith(2, { limit: 50 });
     } finally {
       await client.close();
       await server.close();

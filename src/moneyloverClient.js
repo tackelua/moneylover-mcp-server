@@ -41,6 +41,25 @@ const ensurePositiveAmount = (value, name) => {
   throw new Error(`${name} must be a positive number`);
 };
 
+const ensureAmountString = (value, name) => {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`${name} must be a non-negative finite number`);
+    }
+    return String(value);
+  }
+  return ensureString(value, name);
+};
+
+const ensureFiniteNumber = (value, name) => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`${name} must be a finite number`);
+  }
+  return value;
+};
+
+const ZERO_DECIMAL_CURRENCIES = new Set(['VND', 'JPY', 'KRW', 'IDR']);
+
 const ensureDateString = date => {
   if (!date) {
     throw new Error('date is required');
@@ -172,11 +191,26 @@ export class MoneyloverClient {
   }
 
   async addWallet(params) {
-    return this.#postJson('/wallet/add', {
+    const payload = {
       name: ensureString(params.name, 'name'),
       currency_id: typeof params.currencyId === 'number' ? params.currencyId : parseInt(params.currencyId, 10),
       icon: typeof params.icon === 'string' ? params.icon : 'icon_7'
-    });
+    };
+    if (params.excludeTotal != null) payload.exclude_total = Boolean(params.excludeTotal);
+    if (params.accountType != null) payload.account_type = params.accountType;
+    if (params.initialBalance != null) {
+      const bal = ensureFiniteNumber(params.initialBalance, 'initialBalance');
+      if (bal !== 0) {
+        payload.hasBalance = true;
+        payload.transaction = {
+          amount: Math.abs(bal),
+          typeCategory: bal > 0 ? 1 : 2,
+          displayDate: ensureDateString(params.initialBalanceDate ?? new Date()),
+          note: typeof params.initialBalanceNote === 'string' ? params.initialBalanceNote : ''
+        };
+      }
+    }
+    return this.#postJson('/wallet/add', payload);
   }
 
   async editWallet(id, params = {}) {
@@ -186,6 +220,9 @@ export class MoneyloverClient {
     };
     if (params.name != null) payload.name = ensureString(params.name, 'name');
     if (params.icon != null) payload.icon = ensureString(params.icon, 'icon');
+    if (params.excludeTotal != null) payload.exclude_total = Boolean(params.excludeTotal);
+    if (params.archived != null) payload.archived = Boolean(params.archived);
+    if (params.accountType != null) payload.account_type = params.accountType;
     return this.#postJson('/wallet/edit', payload);
   }
 
@@ -209,12 +246,16 @@ export class MoneyloverClient {
   }
 
   async addCategory(params) {
-    return this.#postJson('/category/add', {
+    const payload = {
       walletId: ensureString(params.walletId, 'walletId'),
       name: ensureString(params.name, 'name'),
       icon: ensureString(params.icon, 'icon'),
       type: typeof params.type === 'number' ? params.type : 1
-    });
+    };
+    if (params.parentId != null && params.parentId !== '') {
+      payload.parent = ensureString(params.parentId, 'parentId');
+    }
+    return this.#postJson('/category/add', payload);
   }
 
   async editCategory(id, params = {}) {
@@ -223,6 +264,9 @@ export class MoneyloverClient {
       icon: ensureString(params.icon, 'icon')
     };
     if (params.name != null) payload.name = ensureString(params.name, 'name');
+    if (params.parentId != null && params.parentId !== '') {
+      payload.parent = ensureString(params.parentId, 'parentId');
+    }
     return this.#postJson('/category/edit', payload);
   }
 
@@ -252,12 +296,153 @@ export class MoneyloverClient {
       with: Array.isArray(params.with) ? params.with : [],
       account: walletId,
       category: await this.#resolveGlobalCategoryId(walletId, categoryId),
-      amount: ensureString(params.amount ?? params.Amount, 'amount'),
+      amount: ensureAmountString(params.amount ?? params.Amount, 'amount'),
       note: typeof params.note === 'string' ? params.note : params.Note ?? '',
       displayDate: ensureDateString(params.date ?? params.Date)
     };
+    if (params.excludeReport != null) payload.exclude_report = Boolean(params.excludeReport);
+    if (params.eventId != null && params.eventId !== '') {
+      payload.event = ensureString(params.eventId, 'eventId');
+    }
+    if (params.parentId != null && params.parentId !== '') {
+      payload.parent = ensureString(params.parentId, 'parentId');
+    }
 
     return this.#postJson('/transaction/add', payload);
+  }
+
+  async adjustBalance(params) {
+    if (!params || typeof params !== 'object') {
+      throw new Error('params is required');
+    }
+
+    const walletId = ensureString(params.walletId, 'walletId');
+    const targetBalance = ensureFiniteNumber(params.targetBalance, 'targetBalance');
+    const displayDate = ensureDateString(params.date ?? new Date());
+    const excludeReport = params.excludeReport == null ? true : Boolean(params.excludeReport);
+    const note = typeof params.note === 'string' ? params.note : '';
+    const rawCategoryId = params.categoryId != null && params.categoryId !== ''
+      ? ensureString(params.categoryId, 'categoryId')
+      : null;
+
+    const walletsRaw = await this.getWallets();
+    const wallets = Array.isArray(walletsRaw) ? walletsRaw : Object.values(walletsRaw ?? {});
+    const wallet = wallets.find(w => w?._id === walletId);
+    if (!wallet) {
+      throw new Error(`Wallet not found: ${walletId}`);
+    }
+
+    const balanceEntry = Object.entries(wallet.balance?.[0] ?? {})[0];
+    const currency = balanceEntry?.[0];
+    const rawBalance = balanceEntry?.[1];
+    const previousBalance = rawBalance === '' || rawBalance == null ? Number.NaN : Number(rawBalance);
+    if (!currency || !Number.isFinite(previousBalance)) {
+      throw new Error(`Unable to parse current balance for wallet ${walletId}`);
+    }
+
+    const rawDelta = Number((targetBalance - previousBalance).toFixed(8));
+    const delta = Object.is(rawDelta, -0) ? 0 : rawDelta;
+
+    if (ZERO_DECIMAL_CURRENCIES.has(currency) && Number.isInteger(previousBalance) && !Number.isInteger(targetBalance)) {
+      throw new Error(`targetBalance for ${currency} must be an integer`);
+    }
+
+    if (delta === 0) {
+      return {
+        adjusted: false,
+        walletId,
+        walletName: wallet.name,
+        currency,
+        previousBalance,
+        targetBalance,
+        delta: 0,
+        excludeReport,
+        transaction: null
+      };
+    }
+
+    const expectedType = delta > 0 ? CategoryType.INCOME : CategoryType.EXPENSE;
+    const metadata = delta > 0 ? 'IS_OTHER_INCOME' : 'IS_OTHER_EXPENSE';
+    const matchesExpectedType = c => c?.type == null || c.type === expectedType;
+    const allCats = await this.getAllCategories();
+    const allCatsList = Array.isArray(allCats) ? allCats : Object.values(allCats ?? {});
+
+    let categoryId;
+    if (rawCategoryId) {
+      categoryId = await this.#resolveGlobalCategoryId(walletId, rawCategoryId, allCatsList);
+      let resolvedCat = allCatsList.find(c => c?._id === categoryId);
+      if (!resolvedCat) {
+        const localCats = await this.getCategories(walletId);
+        const localList = Array.isArray(localCats) ? localCats : Object.values(localCats ?? {});
+        resolvedCat = localList.find(c => c?._id === categoryId || c?._id === rawCategoryId);
+      }
+      if (resolvedCat?.type != null && resolvedCat.type !== expectedType) {
+        throw new Error(
+          `Category ${rawCategoryId} has type ${resolvedCat.type} but adjustment delta ${delta} requires type ${expectedType} (${expectedType === CategoryType.INCOME ? 'income' : 'expense'})`
+        );
+      }
+    } else {
+      const direct = allCatsList.find(
+        c => c?.account === walletId && c?.metadata === metadata && matchesExpectedType(c)
+      );
+      if (direct) {
+        categoryId = direct._id;
+      } else {
+        const accountlessGlobal = allCatsList.find(
+          c => !c?.account && c?.metadata === metadata && matchesExpectedType(c)
+        );
+        if (accountlessGlobal) {
+          categoryId = accountlessGlobal._id;
+        } else {
+          const localCats = await this.getCategories(walletId);
+          const localList = Array.isArray(localCats) ? localCats : Object.values(localCats ?? {});
+          const localMatch = localList.find(c => c?.metadata === metadata && matchesExpectedType(c));
+          if (localMatch) {
+            const mapped = allCatsList.find(
+              c =>
+                c?.metadata === metadata &&
+                matchesExpectedType(c) &&
+                (c?.account === walletId || (Array.isArray(c?.categories) && c.categories.includes(localMatch._id)))
+            );
+            categoryId = mapped ? mapped._id : localMatch._id;
+          } else {
+            const sharedGlobal = allCatsList.find(
+              c =>
+                c?.metadata === metadata &&
+                matchesExpectedType(c) &&
+                Array.isArray(c?.categories) &&
+                c.categories.length > 0
+            );
+            if (!sharedGlobal) {
+              throw new Error(`No ${metadata} category found for wallet ${walletId}; supply categoryId explicitly`);
+            }
+            categoryId = sharedGlobal._id;
+          }
+        }
+      }
+    }
+
+    const transaction = await this.#postJson('/transaction/add', {
+      account: walletId,
+      category: categoryId,
+      amount: Math.abs(delta),
+      displayDate,
+      exclude_report: excludeReport,
+      note,
+      with: []
+    });
+
+    return {
+      adjusted: true,
+      walletId,
+      walletName: wallet.name,
+      currency,
+      previousBalance,
+      targetBalance,
+      delta,
+      excludeReport,
+      transaction
+    };
   }
 
   async transferMoney(params) {
@@ -374,11 +559,18 @@ export class MoneyloverClient {
       _id: ensureString(id, 'transactionId'),
       account: walletId,
       category: await this.#resolveGlobalCategoryId(walletId, categoryId),
-      amount: ensureString(params.amount, 'amount'),
+      amount: ensureAmountString(params.amount, 'amount'),
       displayDate: ensureDateString(params.date),
       note: params.note != null ? String(params.note) : '',
       with: Array.isArray(params.with) ? params.with : []
     };
+    if (params.excludeReport != null) payload.exclude_report = Boolean(params.excludeReport);
+    if (params.eventId != null && params.eventId !== '') {
+      payload.event = ensureString(params.eventId, 'eventId');
+    }
+    if (params.parentId != null && params.parentId !== '') {
+      payload.parent = ensureString(params.parentId, 'parentId');
+    }
 
     return this.#postJson('/transaction/edit', payload);
   }
@@ -393,6 +585,10 @@ export class MoneyloverClient {
 
   async searchTransactions(filters = {}) {
     return this.#postJson('/transaction/search', filters);
+  }
+
+  async getSearchBalance(filters = {}) {
+    return this.#postJson('/transaction/search/balance', filters);
   }
 
   async getDebtTransactions() {

@@ -11,6 +11,21 @@ const DIRECT_TOKEN_ENV_KEYS = ['MONEYLOVER_TOKEN', 'MONEY_LOVER_TOKEN'];
 const ENV_FILE_DISABLE_FLAG = 'MONEYLOVER_MCP_DISABLE_ENV_FILE';
 const ENV_FILE_PATH_ENV = 'MONEYLOVER_MCP_ENV_FILE';
 
+const loadPackageVersion = () => {
+  try {
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(moduleDir, '..', 'package.json'), 'utf8'));
+    if (typeof pkg.version === 'string' && pkg.version.trim() !== '') {
+      return pkg.version.trim();
+    }
+  } catch {
+    // Fallback below
+  }
+  return '0.0.0';
+};
+
+export const SERVER_VERSION = loadPackageVersion();
+
 let envFileLoaded = false;
 
 const normalizeEnvValue = value => {
@@ -240,7 +255,7 @@ const isAuthError = error => {
     return true;
   }
   const message = error.message?.toLowerCase?.() ?? '';
-  return message.includes('unauth') || message.includes('token');
+  return message.includes('unauth') || message.includes('not authorized') || message.includes('token');
 };
 
 const runWithResolvedToken = async (providedToken, fn) => {
@@ -401,6 +416,25 @@ const registerMoneyloverTools = server => {
     }
   );
 
+  const strictDateSchema = z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .describe('Date in YYYY-MM-DD format');
+
+  const amountSchema = z.union([
+    z.number().finite().nonnegative(),
+    z.string().min(1)
+  ]);
+
+  const wrapStructuredContent = (data, arrayKey = 'items') =>
+    Array.isArray(data)
+      ? { [arrayKey]: data }
+      : data && typeof data === 'object'
+        ? data
+        : data == null
+          ? {}
+          : { result: data };
+
   server.registerTool(
     'get_transactions',
     {
@@ -409,14 +443,8 @@ const registerMoneyloverTools = server => {
       inputSchema: {
         ...tokenArgument,
         walletId: z.string().min(1).describe('Wallet identifier'),
-        startDate: z
-          .string()
-          .regex(/\d{4}-\d{2}-\d{2}/)
-          .describe('Start date in YYYY-MM-DD format'),
-        endDate: z
-          .string()
-          .regex(/\d{4}-\d{2}-\d{2}/)
-          .describe('End date in YYYY-MM-DD format')
+        startDate: strictDateSchema.describe('Start date in YYYY-MM-DD format'),
+        endDate: strictDateSchema.describe('End date in YYYY-MM-DD format')
       }
     },
     async ({ token, walletId, startDate, endDate }) => {
@@ -433,21 +461,24 @@ const registerMoneyloverTools = server => {
     'add_transaction',
     {
       title: 'Add Transaction',
-      description: 'Create a new transaction in a wallet.',
+      description: 'Create a new transaction in a wallet. Category IDs from get_categories are resolved to global IDs automatically.',
       inputSchema: {
         ...tokenArgument,
         walletId: z.string().min(1).describe('Wallet identifier'),
         categoryId: z.string().min(1).describe('Category identifier'),
-        amount: z.string().min(1).describe('Transaction amount as string'),
+        amount: amountSchema.describe('Transaction amount (non-negative number or string)'),
         note: z.string().optional().describe('Optional transaction note'),
-        date: z
-          .string()
-          .regex(/\d{4}-\d{2}-\d{2}/)
-          .describe('Display date in YYYY-MM-DD format'),
+        date: strictDateSchema.describe('Display date in YYYY-MM-DD format'),
         with: z
           .array(z.string())
           .optional()
-          .describe('Optional array of related parties')
+          .describe('Optional array of related parties'),
+        excludeReport: z
+          .boolean()
+          .optional()
+          .describe('Exclude this transaction from income/expense reports'),
+        eventId: z.string().min(1).optional().describe('Optional event/campaign identifier'),
+        parentId: z.string().min(1).optional().describe('Optional parent transaction identifier')
       }
     },
     async ({ token, ...payload }) => {
@@ -459,9 +490,44 @@ const registerMoneyloverTools = server => {
             amount: payload.amount,
             note: payload.note,
             date: payload.date,
-            with: payload.with
+            with: payload.with,
+            excludeReport: payload.excludeReport,
+            eventId: payload.eventId,
+            parentId: payload.parentId
           })
         );
+        return formatSuccess(wrapStructuredContent(data));
+      } catch (error) {
+        return formatError(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+  );
+
+  server.registerTool(
+    'adjust_balance',
+    {
+      title: 'Adjust Wallet Balance',
+      description:
+        'Adjust a wallet to an exact target balance (like Money Lover Web Adjust Balance). Computes the delta from the live balance and posts a single IS_OTHER_INCOME / IS_OTHER_EXPENSE adjustment with exclude_report=true by default (no-op when already at target).',
+      inputSchema: {
+        walletId: z.string().min(1).describe('Wallet identifier'),
+        targetBalance: z.number().finite().describe('Exact desired balance in the wallet currency'),
+        date: strictDateSchema.optional().describe('Optional adjustment date in YYYY-MM-DD format (defaults to today)'),
+        note: z.string().optional().describe('Optional adjustment note'),
+        excludeReport: z
+          .boolean()
+          .optional()
+          .describe('Exclude the adjustment from income/expense reports (default true)'),
+        categoryId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional category ID override (auto-resolves IS_OTHER_INCOME / IS_OTHER_EXPENSE when omitted)')
+      }
+    },
+    async payload => {
+      try {
+        const data = await runWithClient(undefined, client => client.adjustBalance(payload));
         return formatSuccess(data ?? {});
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
@@ -527,14 +593,7 @@ const registerMoneyloverTools = server => {
     async payload => {
       try {
         const data = await runWithClient(undefined, client => client.transferMoney(payload));
-        const wrapped = Array.isArray(data)
-          ? { transactions: data }
-          : data && typeof data === 'object'
-            ? data
-            : data == null
-              ? {}
-              : { result: data };
-        return formatSuccess(wrapped);
+        return formatSuccess(wrapStructuredContent(data, 'transactions'));
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
       }
@@ -636,16 +695,24 @@ const registerMoneyloverTools = server => {
     'get_all_categories',
     {
       title: 'Get All Categories',
-      description: 'List ALL categories across ALL wallets with no wallet filter. Use this instead of get_categories when no specific wallet is provided.',
+      description: 'List categories across wallets, optionally filtered by walletId and/or metadata (e.g. IS_OUTGOING_TRANSFER, IS_OTHER_EXPENSE).',
       inputSchema: {
-        limit: z.number().int().min(1).max(500).optional().describe('Maximum categories to return (default 50)')
+        walletId: z.string().min(1).optional().describe('Optional wallet ID to filter categories'),
+        metadata: z.string().min(1).optional().describe('Optional category metadata key to filter by'),
+        limit: z.number().int().min(1).max(2000).optional().describe('Maximum categories to return (default 50, max 2000)')
       }
     },
-    async ({ limit = 50 }) => {
+    async ({ walletId, metadata, limit = 50 }) => {
       try {
-        const all = (await runWithClient(undefined, client => client.getAllCategories())) ?? [];
-        const categories = all.slice(0, limit);
-        return formatSuccess({ categories, total: all.length, returned: categories.length });
+        const raw = (await runWithClient(undefined, client => client.getAllCategories())) ?? [];
+        const all = Array.isArray(raw) ? raw : Object.values(raw);
+        const filtered = all.filter(c => {
+          if (walletId && c.account !== walletId) return false;
+          if (metadata && c.metadata !== metadata) return false;
+          return true;
+        });
+        const categories = filtered.slice(0, limit);
+        return formatSuccess({ categories, total: filtered.length, returned: categories.length });
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
       }
@@ -677,21 +744,52 @@ const registerMoneyloverTools = server => {
     'search_transactions',
     {
       title: 'Search Transactions',
-      description: 'Free-form search across transactions using optional filters (walletId, categoryId, keyword, parties). Use this when no date range is given or when doing a keyword/label search instead of a date-range fetch.',
+      description:
+        'Search transactions via /transaction/search using Money Lover filter keys: accounts (wallet IDs array), categoryIDs (array), note (keyword), startDate, endDate (YYYY-MM-DD), amount ({ from, to }), with (array), limit, offset.',
       inputSchema: {
         filters: z
           .record(z.any())
           .optional()
-          .describe('Arbitrary filter object forwarded to /transaction/search (e.g. walletId, categoryId, dates, with)'),
+          .describe('Filter object forwarded to /transaction/search (e.g. { accounts: [walletId], categoryIDs: [...], note: "keyword", startDate: "2026-12-01", endDate: "2026-12-31", amount: { from: 0, to: 1000000 }, limit: 20, offset: 0 })'),
         limit: z.number().int().min(1).max(200).optional().describe('Max results to return (default 20)')
       }
     },
-    async ({ filters, limit = 20 }) => {
+    async ({ filters, limit }) => {
       try {
-        const raw = await runWithClient(undefined, client => client.searchTransactions(filters ?? {}));
+        const payload = { ...(filters ?? {}) };
+        const effectiveLimit =
+          limit ??
+          (typeof payload.limit === 'number' && Number.isFinite(payload.limit)
+            ? Math.min(Math.max(1, Math.trunc(payload.limit)), 200)
+            : 20);
+        payload.limit = effectiveLimit;
+        const raw = await runWithClient(undefined, client => client.searchTransactions(payload));
         const arr = Array.isArray(raw) ? raw : (raw?.transactions ?? []);
-        const data = arr.slice(0, limit);
+        const data = arr.slice(0, effectiveLimit);
         return formatSuccess({ transactions: data, total: arr.length, returned: data.length });
+      } catch (error) {
+        return formatError(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+  );
+
+  server.registerTool(
+    'get_search_balance',
+    {
+      title: 'Get Search Balance',
+      description:
+        'Fetch server-computed balance summaries via /transaction/search/balance using the same filter object as search_transactions (accounts, categoryIDs, note, startDate, endDate, amount, with).',
+      inputSchema: {
+        filters: z
+          .record(z.any())
+          .optional()
+          .describe('Filter object forwarded to /transaction/search/balance (same keys as search_transactions)')
+      }
+    },
+    async ({ filters }) => {
+      try {
+        const data = await runWithClient(undefined, client => client.getSearchBalance(filters ?? {}));
+        return formatSuccess(wrapStructuredContent(data, 'balances'));
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
       }
@@ -911,31 +1009,31 @@ const registerMoneyloverTools = server => {
   );
   // ===== Mutation tools =====
 
-  const dateArgument = z
-    .string()
-    .regex(/\d{4}-\d{2}-\d{2}/)
-    .describe('Date in YYYY-MM-DD format');
+  const dateArgument = strictDateSchema;
 
   server.registerTool(
     'edit_transaction',
     {
       title: 'Edit Transaction',
       description:
-        'Update an existing transaction. The API requires the full transaction payload on every edit, so you must supply walletId, categoryId, amount, and date (fetch the transaction with get_transactions first if you need the current values). categoryId should be the global category ID from get_all_categories or from an existing transaction response.',
+        'Update an existing transaction. The API requires the full transaction payload on every edit, so supply walletId, categoryId, amount, date, and preserve any existing excludeReport / eventId / parentId flags (fetch with get_transactions first). categoryId is resolved to global automatically.',
       inputSchema: {
         transactionId: z.string().min(1).describe('Transaction identifier'),
         walletId: z.string().min(1).describe('Wallet identifier (required by API)'),
         categoryId: z.string().min(1).describe('Category identifier — use global ID from get_all_categories or an existing transaction'),
-        amount: z.string().min(1).describe('Transaction amount as string'),
+        amount: amountSchema.describe('Transaction amount (non-negative number or string)'),
         date: dateArgument,
         note: z.string().optional().describe('Transaction note'),
-        with: z.array(z.string()).optional().describe('Related parties')
+        with: z.array(z.string()).optional().describe('Related parties'),
+        excludeReport: z.boolean().optional().describe('Exclude this transaction from income/expense reports'),
+        eventId: z.string().min(1).optional().describe('Optional event/campaign identifier'),
+        parentId: z.string().min(1).optional().describe('Optional parent transaction identifier')
       }
     },
     async ({ transactionId, ...params }) => {
       try {
         const data = await runWithClient(undefined, client => client.editTransaction(transactionId, params));
-        return formatSuccess(data ?? {});
+        return formatSuccess(wrapStructuredContent(data));
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
       }
@@ -969,13 +1067,18 @@ const registerMoneyloverTools = server => {
       inputSchema: {
         name: z.string().min(1).describe('Wallet display name'),
         currencyId: z.number().int().positive().describe('Currency identifier (see get_currencies)'),
-        icon: z.string().optional().describe('Icon name (defaults to icon_7)')
+        icon: z.string().optional().describe('Icon name (defaults to icon_7)'),
+        excludeTotal: z.boolean().optional().describe('Exclude this wallet from total balance'),
+        accountType: z.number().int().min(0).optional().describe('Wallet account_type (0 = basic)'),
+        initialBalance: z.number().finite().optional().describe('Optional initial balance to seed on creation'),
+        initialBalanceDate: strictDateSchema.optional().describe('Optional YYYY-MM-DD date for initialBalance'),
+        initialBalanceNote: z.string().optional().describe('Optional note for initialBalance')
       }
     },
-    async ({ name, currencyId, icon }) => {
+    async params => {
       try {
-        const data = await runWithClient(undefined, client => client.addWallet({ name, currencyId, icon }));
-        return formatSuccess(data ?? {});
+        const data = await runWithClient(undefined, client => client.addWallet(params));
+        return formatSuccess(wrapStructuredContent(data));
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
       }
@@ -986,18 +1089,21 @@ const registerMoneyloverTools = server => {
     'edit_wallet',
     {
       title: 'Edit Wallet',
-      description: 'Update a wallet name, icon, or currency.',
+      description: 'Update a wallet name, icon, currency, excludeTotal, or archived status.',
       inputSchema: {
         walletId: z.string().min(1).describe('Wallet identifier'),
-        currencyId: z.number().int().positive().describe('Currency identifier (required by API — use get_currencies for valid IDs, e.g. 30 for COP)'),
+        currencyId: z.number().int().positive().describe('Currency identifier (required by API — use get_currencies for valid IDs, e.g. 4 for VND, 30 for COP)'),
         name: z.string().min(1).optional().describe('New display name'),
-        icon: z.string().optional().describe('New icon name')
+        icon: z.string().optional().describe('New icon name'),
+        excludeTotal: z.boolean().optional().describe('Exclude this wallet from total balance'),
+        archived: z.boolean().optional().describe('Archive/unarchive wallet'),
+        accountType: z.number().int().min(0).optional().describe('Wallet account_type (0 = basic)')
       }
     },
     async ({ walletId, ...params }) => {
       try {
         const data = await runWithClient(undefined, client => client.editWallet(walletId, params));
-        return formatSuccess(data ?? {});
+        return formatSuccess(wrapStructuredContent(data));
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
       }
@@ -1032,13 +1138,14 @@ const registerMoneyloverTools = server => {
         walletId: z.string().min(1).describe('Wallet to create the category in'),
         name: z.string().min(1).describe('Category name'),
         icon: z.string().min(1).describe('Icon identifier (see get_icons)'),
-        type: z.number().int().min(1).max(2).describe('1 = expense, 2 = income')
+        type: z.number().int().min(1).max(2).describe('1 = income, 2 = expense'),
+        parentId: z.string().min(1).optional().describe('Optional parent category ID for subcategories')
       }
     },
-    async ({ walletId, name, icon, type }) => {
+    async ({ walletId, name, icon, type, parentId }) => {
       try {
-        const data = await runWithClient(undefined, client => client.addCategory({ walletId, name, icon, type }));
-        return formatSuccess(data ?? {});
+        const data = await runWithClient(undefined, client => client.addCategory({ walletId, name, icon, type, parentId }));
+        return formatSuccess(wrapStructuredContent(data));
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
       }
@@ -1049,17 +1156,18 @@ const registerMoneyloverTools = server => {
     'edit_category',
     {
       title: 'Edit Category',
-      description: 'Rename a category or update its icon.',
+      description: 'Rename a category, update its icon, or change its parent category.',
       inputSchema: {
         categoryId: z.string().min(1).describe('Category identifier'),
         icon: z.string().min(1).describe('Icon identifier (required by API even when only renaming — use get_icons for valid names, e.g. icon_3)'),
-        name: z.string().min(1).optional().describe('New category name')
+        name: z.string().min(1).optional().describe('New category name'),
+        parentId: z.string().min(1).optional().describe('Optional parent category ID')
       }
     },
     async ({ categoryId, ...params }) => {
       try {
         const data = await runWithClient(undefined, client => client.editCategory(categoryId, params));
-        return formatSuccess(data ?? {});
+        return formatSuccess(wrapStructuredContent(data));
       } catch (error) {
         return formatError(error instanceof Error ? error : new Error(String(error)));
       }
@@ -1093,7 +1201,7 @@ const registerMoneyloverTools = server => {
 export const createMoneyloverServer = () => {
   const server = new McpServer({
     name: 'moneylover-mcp-server',
-    version: '0.0.3'
+    version: SERVER_VERSION
   });
   registerMoneyloverTools(server);
   return server;

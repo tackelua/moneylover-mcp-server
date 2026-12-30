@@ -1,5 +1,10 @@
 #!/usr/bin/env node
-import { startMoneyloverServer } from './server.js';
+import { SERVER_VERSION, startMoneyloverServer } from './server.js';
+
+if (process.argv.includes('--version') || process.argv.includes('-v')) {
+  console.log(SERVER_VERSION);
+  process.exit(0);
+}
 
 startMoneyloverServer().catch(error => {
   const err = error instanceof Error ? error : new Error(String(error));

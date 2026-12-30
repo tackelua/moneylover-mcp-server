@@ -1,6 +1,6 @@
 # Money Lover MCP Server
 
-Node.js implementation of a Model Context Protocol (MCP) server that wraps the unofficial Money Lover REST API. The server exposes 34 MCP tools covering authentication, wallets, categories, transactions, wallet transfers, events, debts, and static configuration — enabling AI assistants or MCP-compatible clients to query and manage personal finance data.
+Node.js implementation of a Model Context Protocol (MCP) server that wraps the unofficial Money Lover REST API. The server exposes 36 MCP tools covering authentication, wallets, categories, transactions, wallet transfers, balance adjustments, events, debts, and static configuration — enabling AI assistants or MCP-compatible clients to query and manage personal finance data.
 
 <a href="https://glama.ai/mcp/servers/@ferdhika31/moneylover-mcp">
   <img width="380" height="200" src="https://glama.ai/mcp/servers/@ferdhika31/moneylover-mcp/badge" alt="Money Lover Server MCP server" />
@@ -9,8 +9,8 @@ Node.js implementation of a Model Context Protocol (MCP) server that wraps the u
 ## Features
 
 - Auto-authentication via `EMAIL`/`PASSWORD` environment variables — no token passing required for most tools.
-- 23 read tools covering user info, wallets, categories, transactions, events, debts, icons, providers, and static config.
-- 10 write tools: create, update, and delete transactions, wallets, and categories, plus transfers between wallets.
+- 24 read tools covering user info, wallets, categories, transactions, search totals, events, debts, icons, providers, and static config.
+- 11 write tools: create, update, and delete transactions, wallets, and categories, plus wallet transfers and balance adjustments.
 - Large responses truncated automatically to keep LLM context manageable (configurable via `limit` parameter).
 - Stdio-based server compatible with Claude Code, Claude Desktop, Cursor, and any MCP host.
 - Token caching per email under `~/.moneylover-mcp/` with automatic refresh on auth errors.
@@ -100,8 +100,8 @@ And enable it in `.claude/settings.json`:
 | `get_wallet_balance` | Balance summary for a wallet. | `walletId` |
 | `get_shared_wallets` | Wallets shared with other users. | — |
 | `get_awaiting_shared_wallets` | Pending share invitations. | — |
-| `add_wallet` | Create a new wallet. | `name`, `currencyId`; optional `icon` |
-| `edit_wallet` | Update wallet name, icon, or currency. | `walletId`, `currencyId` (required by API); optional `name`, `icon` |
+| `add_wallet` | Create a new wallet. | `name`, `currencyId`; optional `icon`, `excludeTotal`, `accountType`, `initialBalance`, `initialBalanceDate`, `initialBalanceNote` |
+| `edit_wallet` | Update wallet name, icon, currency, or flags. | `walletId`, `currencyId` (required by API); optional `name`, `icon`, `excludeTotal`, `archived`, `accountType` |
 | `delete_wallet` | Delete a wallet permanently. | `walletId` |
 
 ### Categories
@@ -109,9 +109,9 @@ And enable it in `.claude/settings.json`:
 | Tool | Description | Arguments |
 |------|-------------|-----------|
 | `get_categories` | Categories for a specific wallet. | `walletId` |
-| `get_all_categories` | All categories across every wallet. | optional `limit` (default 50) |
-| `add_category` | Create a category in a wallet. | `walletId`, `name`, `icon` (use `get_icons` to get valid names, e.g. `icon_3`), `type` (1=income, 2=expense) |
-| `edit_category` | Rename a category or change its icon. | `categoryId`, `icon` (required by API even when only renaming); optional `name` |
+| `get_all_categories` | All categories across wallets (filterable). | optional `walletId`, `metadata`, `limit` (default 50, max 2000) |
+| `add_category` | Create a category in a wallet. | `walletId`, `name`, `icon` (use `get_icons` to get valid names, e.g. `icon_3`), `type` (1=income, 2=expense); optional `parentId` |
+| `edit_category` | Rename a category or change its icon/parent. | `categoryId`, `icon` (required by API even when only renaming); optional `name`, `parentId` |
 | `delete_category` | Delete a category. | `categoryId` |
 
 
@@ -120,11 +120,13 @@ And enable it in `.claude/settings.json`:
 | Tool | Description | Arguments |
 |------|-------------|-----------|
 | `get_transactions` | Transactions in a date range. | `walletId`, `startDate`, `endDate` (YYYY-MM-DD) |
-| `add_transaction` | Create a transaction. Category IDs from `get_categories` are resolved to global IDs automatically. | `walletId`, `categoryId`, `amount`, `date`; optional `note`, `with` |
+| `add_transaction` | Create a transaction. Category IDs from `get_categories` are resolved to global IDs automatically. | `walletId`, `categoryId`, `amount`, `date`; optional `note`, `with`, `excludeReport`, `eventId`, `parentId` |
+| `adjust_balance` | Adjust a wallet to an exact target balance (defaults to `excludeReport=true`). | `walletId`, `targetBalance`; optional `date`, `note`, `excludeReport`, `categoryId` |
 | `transfer_money` | Transfer money between wallets. Transfer categories are resolved automatically. | `fromWalletId`, `toWalletId`, `amount`, `date`; optional `toAmount`, `note`, `fromNote`, `toNote`, `excludeReport`, `fee`, `feeCategoryId`, `feeWalletId`, `feeNote`, `outgoingCategoryId`, `incomingCategoryId` |
-| `edit_transaction` | Update a transaction. The API requires the full payload on every edit — fetch the transaction first if you need current values. `categoryId` is resolved to global automatically. | `transactionId`, `walletId`, `categoryId`, `amount`, `date`; optional `note`, `with` |
+| `edit_transaction` | Update a transaction. The API requires the full payload on every edit — fetch the transaction first if you need current values. `categoryId` is resolved to global automatically. | `transactionId`, `walletId`, `categoryId`, `amount`, `date`; optional `note`, `with`, `excludeReport`, `eventId`, `parentId` |
 | `delete_transaction` | Delete a transaction. | `transactionId` |
-| `search_transactions` | Free-form search with optional filters. | optional `filters`, `limit` (default 20) |
+| `search_transactions` | Search transactions with Money Lover filters (`accounts`, `categoryIDs`, `note`, `startDate`, `endDate`, `amount`, `with`). | optional `filters`, `limit` (default 20) |
+| `get_search_balance` | Aggregate total inflow, outflow, and net balance for a search filter set. | optional `filters` |
 | `get_debt_transactions` | Transactions flagged as debts/loans. | — |
 | `get_related_transactions` | Related transactions by ID list. | `ids` (array) |
 | `get_related_transactions_by_category` | Related transactions for a category. | `categoryId` |
