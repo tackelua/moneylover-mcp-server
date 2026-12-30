@@ -1,10 +1,6 @@
 # Money Lover MCP Server
 
-Node.js implementation of a Model Context Protocol (MCP) server that wraps the unofficial Money Lover REST API. The server exposes 36 MCP tools covering authentication, wallets, categories, transactions, wallet transfers, balance adjustments, events, debts, and static configuration — enabling AI assistants or MCP-compatible clients to query and manage personal finance data.
-
-<a href="https://glama.ai/mcp/servers/@ferdhika31/moneylover-mcp">
-  <img width="380" height="200" src="https://glama.ai/mcp/servers/@ferdhika31/moneylover-mcp/badge" alt="Money Lover Server MCP server" />
-</a>
+Node.js implementation of a Model Context Protocol (MCP) server that wraps the unofficial Money Lover REST API (`AuthJWT`). The server exposes 36 MCP tools covering authentication, wallets, categories, transactions, atomic wallet transfers, balance adjustments, search totals, events, debts, and static configuration — enabling AI assistants or MCP-compatible clients to query and manage personal finance data.
 
 ## Features
 
@@ -41,9 +37,9 @@ Add `.mcp.json` at the project root:
 ```json
 {
   "mcpServers": {
-    "mcp-moneylover": {
+    "moneylover": {
       "command": "node",
-      "args": ["/absolute/path/to/moneylover-mcp/src/server.js"],
+      "args": ["/absolute/path/to/moneylover-mcp-server/src/server.js"],
       "env": {
         "EMAIL": "your@email.com",
         "PASSWORD": "your-password"
@@ -56,17 +52,17 @@ Add `.mcp.json` at the project root:
 And enable it in `.claude/settings.json`:
 
 ```json
-{ "enabledMcpjsonServers": ["mcp-moneylover"] }
+{ "enabledMcpjsonServers": ["moneylover"] }
 ```
 
-### Global Configuration (Claude Desktop / Cursor)
+### Global Configuration (Claude Desktop / Antigravity / Codex)
 
 ```json
 {
   "mcpServers": {
-    "mcp-moneylover": {
+    "moneylover": {
       "command": "npx",
-      "args": ["@ferdhika31/moneylover-mcp@latest"],
+      "args": ["-y", "moneylover-mcp-server@latest"],
       "env": {
         "EMAIL": "your@email.com",
         "PASSWORD": "your-password"
@@ -178,96 +174,14 @@ npm test
 
 ### Integration Tests (mcp-tester)
 
-[mcp-tester](https://furydocs.io/mcp-tester/latest/guide/) is a ReAct-agent-based MCP testing framework. It starts the server, drives an LLM to call tools in response to natural-language prompts, and asserts the correct tools were called with correct arguments.
-
-#### Install
-
-```bash
-pipx install --index-url https://pypi.artifacts.furycloud.io/simple/ mcp-tester
-```
-
-#### Configure
-
-`tests/mcp-tester/mcps.json` — point at the local server with your credentials:
-
-```json
-{
-  "mcp-moneylover": {
-    "command": "node",
-    "args": ["/absolute/path/to/src/server.js"],
-    "transport": "stdio",
-    "env": {
-      "EMAIL": "your@email.com",
-      "PASSWORD": "your-password"
-    }
-  }
-}
-```
-
-#### Run
-
-```bash
-mcp-tester run-tests \
-  --mcps tests/mcp-tester/mcps.json \
-  --model gpt-4o-mini \
-  --concurrent-runs 3 \
-  tests/mcp-tester/read-tools.yaml
-```
-
-#### Results
-
-`tests/mcp-tester/read-tools.yaml` contains 25 integration tests covering every read tool:
-
-```
-total 25, success 25, failures 0
-```
-
-Key decisions that make the tests stable:
-
-- **No token parameter on read tools** — exposing an optional `token` field caused LLMs to inject wallet IDs into it. The server authenticates automatically via env vars.
-- **Response truncation** — several endpoints return hundreds of thousands of records from the shared MoneyLover database. Tools accept a `limit` parameter (default: 20–100) to keep LLM context under control.
-- **Dict wrapping** — all tool responses return a JSON object (never a bare array) so MCP framework validation passes.
-
-#### Write-Tool Tests (mcp-tester)
-
-Three additional YAML files test the full CRUD lifecycle for wallets, categories, and transactions across three sequential phases. Each phase runs all three resource types concurrently.
-
-| File | Phase | Tests |
-|------|-------|-------|
-| `write-create.yaml` | Create | `add_wallet`, `add_category`, `add_transaction` |
-| `write-edit.yaml` | Edit | `edit_wallet`, `edit_category`, `edit_transaction` |
-| `write-delete.yaml` | Delete | `delete_wallet`, `delete_category`, `delete_transaction` |
-
-Run phases in order — each depends on the previous:
-
-```bash
-# Phase 1: Create
-mcp-tester run-tests --mcps tests/mcp-tester/mcps.json --model gpt-4o-mini --concurrent-runs 3 tests/mcp-tester/write-create.yaml
-
-# Phase 2: Edit (after Phase 1 passes)
-mcp-tester run-tests --mcps tests/mcp-tester/mcps.json --model gpt-4o-mini --concurrent-runs 3 tests/mcp-tester/write-edit.yaml
-
-# Phase 3: Delete (after Phase 2 passes)
-mcp-tester run-tests --mcps tests/mcp-tester/mcps.json --model gpt-4o-mini --concurrent-runs 3 tests/mcp-tester/write-delete.yaml
-```
-
-Results across all three phases:
-
-```
-Phase 1 (Create): total 3, success 3, failures 0
-Phase 2 (Edit):   total 3, success 3, failures 0
-Phase 3 (Delete): total 3, success 3, failures 0
-```
-
-Key design decisions for write-tool tests:
-
-- **Discovery before mutation** — Edit and delete tests instruct the agent to first call a read tool (`get_wallets`, `get_categories`, `get_transactions`) to locate the target by name, then call the mutation tool. This mirrors real-world agent behaviour where IDs are not known in advance.
-- **`args: !any` for write tool assertions** — The framework requires exact arg matching. Write tools accept optional fields (`icon`, `with`, etc.) that the agent may include at its discretion; `!any` verifies the tool was called and succeeded without failing on harmless extras. Read-tool assertions can use exact arg matching because their schemas have no optional fields the LLM would add spontaneously.
-- **Predictable identifiers** — Test resources use fixed names (`MCP-Test-Wallet`, `MCP-Test-Category`) and a fixed note (`MCP test transaction`) so the agent can locate them by name during the edit and delete phases without needing to share state between test runs.
-- **Full-payload edit assertions** — `edit_transaction` is a full-replace operation; the test prompt instructs the agent to fetch the existing transaction first (`get_transactions`) and carry forward all current field values, only changing the note. This validates the multi-step reasoning the tool description requires.
+The `tests/mcp-tester/` directory contains optional YAML suites (`read-tools.yaml`, `write-create.yaml`, `write-edit.yaml`, `write-delete.yaml`) for end-to-end LLM tool testing with `mcp-tester`.
 
 ## Security Notes
 
 - Never commit real credentials or tokens.
 - Cached tokens live in `~/.moneylover-mcp/` restricted to the current user.
 - Delete that directory to revoke all cached sessions.
+
+## Credits
+
+Built on top of earlier Money Lover MCP work by [Ferdhika Yudira (`ferdhika31/moneylover-mcp`)](https://github.com/ferdhika31/moneylover-mcp) and [Juan Sebastián (`juansebashr/moneylover-mcp`)](https://github.com/juansebashr/moneylover-mcp), licensed under ISC.

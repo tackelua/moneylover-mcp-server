@@ -1,8 +1,8 @@
 {
   "mcpServers": {
-    "mcp-moneylover": {
-      "command": "node",
-      "args": ["/absolute/path/to/moneylover-mcp/src/server.js"],
+    "moneylover": {
+      "command": "npx",
+      "args": ["-y", "moneylover-mcp-server@latest"],
       "env": {
         "EMAIL": "your@email.com",
         "PASSWORD": "your-password"
