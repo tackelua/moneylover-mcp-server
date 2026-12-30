@@ -21,8 +21,8 @@
   "main": "src/index.js",
   "exports": "./src/index.js",
   "bin": {
-    "moneylover-mcp-server": "./src/cli.js",
-    "moneylover-mcp": "./src/cli.js"
+    "moneylover-mcp-server": "src/cli.js",
+    "moneylover-mcp": "src/cli.js"
   },
   "files": [
     "src/",
